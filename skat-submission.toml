@@ -1,5 +1,5 @@
 name = "faustregel"
-author = "Phaleanopsis"
+author = "phaleanopsis"
 language = "Rust"
 protocol = 1
 capabilities = ["play"]
