@@ -1,0 +1,10 @@
+name = "faustregel"
+author = "Phaleanopsis"
+language = "Rust"
+protocol = 1
+capabilities = ["play"]
+games = ["suit-plain"]
+build = "cargo build --release --offline"
+run = "target/release/league-bot --bot v4 --name faustregel"
+code = ["crates"]
+image = "rust"
