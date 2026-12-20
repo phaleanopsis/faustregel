@@ -3,6 +3,7 @@ resolver = "2"
 members = ["crates/skat-core", "crates/league-bot"]
 
 [workspace.package]
+rust-version = "1.83"
 edition = "2021"
 version = "0.1.0"
 

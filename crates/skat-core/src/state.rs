@@ -224,7 +224,7 @@ impl GameState {
             return CardSet::EMPTY;
         }
         let n = self.num_played as usize;
-        let lead = if n.is_multiple_of(3) {
+        let lead = if n % 3 == 0 {
             None
         } else {
             Some(self.history[n - n % 3])
@@ -258,7 +258,7 @@ impl GameState {
         self.history[self.num_played as usize] = card;
         self.num_played += 1;
 
-        if !self.num_played.is_multiple_of(3) {
+        if self.num_played % 3 != 0 {
             self.to_move = self.to_move.next();
             return None;
         }
