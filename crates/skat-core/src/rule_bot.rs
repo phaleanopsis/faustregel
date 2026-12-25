@@ -1,4 +1,7 @@
-//! A deterministic, rule-based baseline player for **suit games**.
+//! A deterministic, rule-based baseline player for all game types.
+//!
+//! **Grand** has no rules of its own: it is a suit game with four trumps. Only three things are read differently, see
+//! [`Ctx::highest_holds`], [`Ctx::enough_trumps`] and [`Ctx::cash`]. **Null** has its own branch, see [`null`].
 //!
 //! The bot's logic is an explicit decision tree, [`DECISION_TREE`]: question nodes with
 //! a yes and a no edge, and action nodes at the ends. [`RuleBot::decide_traced`] walks
@@ -8,7 +11,6 @@
 //!
 //! The bot only uses [`Knowledge`] derived from its own [`Observation`]. Ties are
 //! broken in a fixed order: the same information state always gives the same card.
-//! Grand and Null are not supported yet: there it plays its cheapest legal card.
 //!
 //! # Terms
 //! * **Secure**: the card wins the trick for my side whatever the opponents still to play
@@ -30,7 +32,7 @@
 //!   their partner is the middle player in the trick, their longest if the declarer is.
 
 use crate::agent::Agent;
-use crate::card::Card;
+use crate::card::{Card, Rank};
 use crate::cards::CardSet;
 use crate::knowledge::Knowledge;
 use crate::position::Position;
@@ -40,6 +42,8 @@ use crate::sampler::{sample_worlds, unbeaten_share, SetupPrior, World};
 use crate::state::Observation;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
+
+pub mod null;
 
 /// A node of the decision tree. Questions have both `yes` and `no`; actions have neither.
 /// `text` is a short label for drawing; `help` explains it precisely.
@@ -91,11 +95,10 @@ pub const ROOT: &str = "single_legal";
 /// in the GUI); node ids are English.
 #[rustfmt::skip]
 pub const DECISION_TREE: &[TreeNode] = &[
-    q("single_legal", "Nur eine Karte erlaubt?", "Habe ich genau eine erlaubte Karte?", "play_only", "suit_game"),
+    q("single_legal", "Nur eine Karte erlaubt?", "Habe ich genau eine erlaubte Karte?", "play_only", "null_game"),
     act("play_only", "Spielen", "Die einzige erlaubte Karte spielen."),
-    q("suit_game", "Farbspiel?", "Ist es ein Farbspiel? Grand und Null werden noch nicht unterstützt.", "leading", "unsupported"),
-    act("unsupported", "Billigste Karte", "Grand/Null noch nicht unterstützt: die billigste erlaubte Karte spielen."),
-    q("leading", "Spiele ich aus?", "Bin ich der Erste in diesem Stich?", "is_declarer", "partner_secure"),
+    q("null_game", "Null?", "Ist es ein Nullspiel? Dann gelten ganz andere Regeln.", "n_leads", "leading"),
+    q("leading", "Spiele ich aus?", "Bin ich der Erste in diesem Stich? Beim Bedienen gelten im Farbspiel und im Grand dieselben Regeln.", "is_declarer", "partner_secure"),
     q("is_declarer", "Alleinspieler?", "Bin ich der Alleinspieler?", "d_first_round", "e_cash"),
     // Declarer leads.
     q("d_first_round", "Ass in erster Runde?", "Habe ich die höchste Karte (Ass oder Zehn) einer Beifarbe, von der noch keine Karte gespielt wurde, kein Gegner sicher frei ist und noch mindestens 3 Karten dieser Farbe ungesehen sind, sodass beide Gegner wohl bedienen? (V4: abgeschaltet, erst Trümpfe ziehen.)", "d_cash_first", "d_trumps_out"),
@@ -103,15 +106,15 @@ pub const DECISION_TREE: &[TreeNode] = &[
     q("d_trumps_out", "Trümpfe noch draußen?", "Habe ich Trümpfe, und können die Gegner noch welche haben?", "d_top_trump", "d_secure_side"),
     q("d_top_trump", "Höchster Trumpf?", "Habe ich einen Trumpf, den kein Gegner mehr schlagen kann?", "d_lead_top_trump", "d_majority"),
     act("d_lead_top_trump", "Höchsten Trumpf ziehen", "Meinen höchsten sicheren Trumpf ausspielen."),
-    q("d_majority", "Trumpfmehrheit?", "Habe ich mindestens so viele Trümpfe, wie die Gegner noch haben können?", "d_pull_trumps", "d_secure_side"),
+    q("d_majority", "Trumpfmehrheit?", "Habe ich mindestens so viele Trümpfe, wie die Gegner noch haben können? (Grand: außerdem mindestens zwei.)", "d_pull_trumps", "d_secure_side"),
     act("d_pull_trumps", "Trumpf ziehen (billig)", "Trümpfe ziehen: meinen billigsten Trumpf ausspielen (V4: meinen höchsten Buben, falls ich einen habe)."),
-    q("d_secure_side", "Sichere Beikarte?", "Habe ich eine Beikarte (kein Trumpf), die den Stich sicher gewinnt, egal was die Gegner haben?", "d_cash_side", "d_has_side"),
-    act("d_cash_side", "Abziehen", "Die sichere Beikarte mit den meisten Augen ausspielen."),
+    q("d_secure_side", "Sichere Beikarte?", "Habe ich eine Beikarte (kein Trumpf), die den Stich sicher gewinnt, egal was die Gegner haben? (Grand: die höchste ihrer Farbe.)", "d_cash_side", "d_has_side"),
+    act("d_cash_side", "Abziehen", "Die sichere Beikarte mit den meisten Augen ausspielen. (Grand: aus der längsten Farbe.)"),
     q("d_has_side", "Noch Beikarten?", "Habe ich noch Karten, die kein Trumpf sind?", "d_cheap_side", "d_high_trump"),
     act("d_cheap_side", "Billigste Beikarte", "Meine billigste Beikarte ausspielen."),
     act("d_high_trump", "Höchsten Trumpf spielen", "Nur noch Trümpfe: den höchsten ausspielen."),
     // Defender leads.
-    q("e_cash", "Abziehbare Karte?", "Kann ich eine hohe Beikarte abziehen? Sie muss sicher sein, oder es ist die erste Runde ihrer Farbe und der Alleinspieler ist darin nicht sicher frei (gezeigt oder abgezählt).", "e_cash_play", "e_partner_void"),
+    q("e_cash", "Abziehbare Karte?", "Kann ich eine hohe Beikarte abziehen? Sie muss sicher sein, oder es ist die erste Runde ihrer Farbe und der Alleinspieler ist darin nicht sicher frei (gezeigt oder abgezählt). (Grand: die höchste ihrer Farbe.)", "e_cash_play", "e_partner_void"),
     act("e_cash_play", "Abziehen", "Die abziehbare Karte mit den meisten Augen ausspielen."),
     q("e_partner_void", "Partner kann stechen?", "Ist mein Partner in einer Beifarbe sicher frei (gezeigt oder abgezählt), die ich habe, kann er noch stechen, und kann der Alleinspieler sie noch haben?", "e_partner_ruff", "e_has_side"),
     act("e_partner_ruff", "Klein anspielen", "Meine niedrigste Karte dieser Farbe ausspielen, damit mein Partner sticht."),
@@ -125,10 +128,28 @@ pub const DECISION_TREE: &[TreeNode] = &[
     act("smear", "Schmieren", "Schmieren: meine Karte mit den meisten Augen zugeben (Nicht-Trümpfe zuerst)."),
     q("can_win", "Sicher gewinnbar?", "Habe ich eine Karte, die den Stich sicher gewinnt, egal was die Gegner nach mir haben? (V4, Gegenspieler: Buben zählen nur, wenn schon mindestens 10 Augen im Stich liegen.)", "following", "cheapest"),
     q("following", "Bediene ich?", "Habe ich die ausgespielte Farbe?", "take_most", "trick_points"),
-    act("take_most", "Mit meisten Augen nehmen", "Den Stich mit der gewinnenden Karte nehmen, die die meisten Augen hat."),
+    act("take_most", "Mit meisten Augen nehmen", "Den Stich mit der gewinnenden Karte nehmen, die die meisten Augen hat. "),
     q("trick_points", "Augen im Stich?", "Liegen schon Augen im Stich? (Eine Karte mit Augen werfe ich ohnehin nicht ab, solange ich eine ohne habe.)", "ruff", "cheapest"),
     act("ruff", "Billig stechen", "Mit dem schwächsten sicheren Trumpf stechen (nach Stärke, nicht nach Augen: Buben behalten; Ass und Zehn nur, wenn nichts anderes sticht). V4, Alleinspieler: mit Trumpf-Zehn oder -Ass, wenn sie sticht (die Augen sicher nach Hause bringen)."),
     act("cheapest", "Billigste Karte", "Meine billigste Karte: nie Ass oder Zehn, solange es anders geht; dann Nicht-Trümpfe vor Trümpfen, wenigste Augen, keine hohe Karte, kürzeste Farbe, niedrigster Rang."),
+    // Null.
+    q("n_leads", "Spiele ich aus?", "Null: Bin ich der Erste in diesem Stich?", "n_lead_declarer", "n_follows"),
+    q("n_lead_declarer", "Alleinspieler?", "Bin ich der Alleinspieler? Dann darf ich keinen Stich bekommen.", "n_d_lead", "n_e_partner_suit"),
+    act("n_d_lead", "Früh loswerden", "Die höchste Karte ausspielen, unter der höchstens eine und über der noch mindestens drei Karten draußen sind: Jetzt wird sie fast sicher übernommen, später vielleicht nicht mehr. Gibt es keine: die Karte, unter der am wenigsten Karten draußen sind."),
+    q("n_e_partner_suit", "Farbe des Partners?", "Habe ich eine 7, 8 oder 9 der Farbe, die mein Partner zuletzt ausgespielt hat, und kann der Alleinspieler sie noch haben?", "n_e_return", "n_e_lead"),
+    act("n_e_return", "Farbe zurückspielen", "Die niedrigste Karte der Farbe des Partners nachspielen."),
+    act("n_e_lead", "Kurze Farbe, klein", "Die niedrigste Karte meiner kürzesten Farbe ausspielen, die der Alleinspieler noch haben kann."),
+    q("n_follows", "Bediene ich?", "Habe ich die ausgespielte Farbe?", "n_e_escaped", "n_throw_declarer"),
+    q("n_e_escaped", "Alleinspieler schon sicher?", "Hat der Alleinspieler in diesem Stich schon gespielt, und liegt eine Karte von uns höher?", "n_e_unload", "n_e_partner_high"),
+    act("n_e_unload", "Höchste Karte loswerden", "Die höchste Karte der Farbe spielen und die kleinen für später behalten."),
+    q("n_e_partner_high", "Partner liegt hoch?", "Liegt mein Partner mit einer 9 oder höher vorn, und kann ich darüber gehen? Der Alleinspieler kommt dann ohnehin leicht darunter.", "n_e_over", "n_under"),
+    act("n_e_over", "Knapp drüber", "Die niedrigste Karte spielen, die über der des Partners liegt, und die kleinen für später behalten."),
+    q("n_under", "Drunter bleiben?", "Habe ich eine Karte, die kleiner ist als die höchste im Stich?", "n_duck", "n_low"),
+    act("n_duck", "Höchste darunter", "Die höchste Karte spielen, die noch unter der höchsten im Stich liegt."),
+    act("n_low", "Niedrigste Karte", "Ich muss drüber: die niedrigste Karte spielen."),
+    q("n_throw_declarer", "Alleinspieler?", "Ich kann nicht bedienen und werfe ab. Bin ich der Alleinspieler?", "n_d_throw", "n_e_throw"),
+    act("n_d_throw", "Gefahr abwerfen", "Die höchste Karte der gefährlichsten Farbe abwerfen. (Gefahr: meine Karten einer Farbe von unten mit den ungesehenen verglichen, kleinste gegen kleinste; wie viele fremde Karten zu viel darunter liegen.)"),
+    act("n_e_throw", "Kurze Farbe, hoch", "Die höchste Karte meiner kürzesten Farbe abwerfen, um dort frei zu werden."),
 ];
 
 /// German names for the facts shown with each decision step.
@@ -387,24 +408,18 @@ impl RuleBot {
             format!("erlaubt: {}", de::cards(ctx.gt, legal)),
         ) {
             t.act("play_only", legal.lowest().unwrap())
-        } else if !t.ask(
-            "suit_game",
-            matches!(ctx.gt, GameType::Suit(_)),
-            de::game(ctx.gt),
-        ) {
-            t.act("unsupported", ctx.cheapest(legal))
-        } else if t.ask("leading", ctx.k.current_trick().is_empty(), "") {
-            if t.ask(
-                "is_declarer",
-                ctx.k.is_declarer(),
-                format!("Alleinspieler: {}", de::pos(ctx.k.declarer())),
-            ) {
-                ctx.declarer_lead(&mut t)
-            } else {
-                ctx.defender_lead(&mut t)
-            }
-        } else {
+        } else if t.ask("null_game", ctx.gt.is_null(), de::game(ctx.gt)) {
+            ctx.null_play(&mut t)
+        } else if !t.ask("leading", ctx.k.current_trick().is_empty(), "") {
             ctx.follow(&mut t)
+        } else if t.ask(
+            "is_declarer",
+            ctx.k.is_declarer(),
+            format!("Alleinspieler: {}", de::pos(ctx.k.declarer())),
+        ) {
+            ctx.declarer_lead(&mut t)
+        } else {
+            ctx.defender_lead(&mut t)
         };
         Decision {
             card,
@@ -654,6 +669,29 @@ impl<'a> Ctx<'a> {
         set.iter().filter(|&c| f(c)).collect()
     }
 
+    // ---------- what differs in Grand ----------
+
+    /// Grand: a leading player trusts the highest card left of a suit. Only Jacks could take it.
+    fn highest_holds(&self, card: Card) -> bool {
+        self.k.is_top(card)
+    }
+
+    /// Enough trumps to pull the opponents' without the highest one. Grand: a single Jack stays at home.
+    fn enough_trumps(&self, mine: u32, theirs: u32) -> bool {
+        mine >= theirs && (self.gt != GameType::Grand || mine >= 2)
+    }
+
+    /// Which winner the declarer cashes: the one with the most points. Grand: from the longest suit.
+    fn cash(&self, winners: CardSet) -> Card {
+        if self.gt != GameType::Grand {
+            return self.most_points(winners);
+        }
+        winners
+            .iter()
+            .max_by_key(|&c| (self.mine(self.eff(c)).len(), c.points()))
+            .expect("cash from empty set")
+    }
+
     // ---------- declarer leads ----------
 
     fn declarer_lead(&self, t: &mut Tracer) -> Card {
@@ -706,7 +744,7 @@ impl<'a> Ctx<'a> {
             }
             if t.ask(
                 "d_majority",
-                my_trumps.len() >= opp_trumps.len(),
+                self.enough_trumps(my_trumps.len(), opp_trumps.len()),
                 format!("{} gegen {}", my_trumps.len(), opp_trumps.len()),
             ) {
                 let jacks = self.filter(my_trumps, |c| c.is_jack());
@@ -719,13 +757,16 @@ impl<'a> Ctx<'a> {
             }
         }
         let side = hand - self.trumps();
-        let secure = self.filter(side, |c| self.secure(c, self.eff(c)));
+        let secure = self.filter(side, |c| match self.gt {
+            GameType::Grand => self.highest_holds(c),
+            _ => self.secure(c, self.eff(c)),
+        });
         if t.ask(
             "d_secure_side",
             !secure.is_empty(),
             format!("sicher: {}", self.show(secure)),
         ) {
-            return t.act("d_cash_side", self.most_points(secure));
+            return t.act("d_cash_side", self.cash(secure));
         }
         if t.ask(
             "d_has_side",
@@ -749,6 +790,9 @@ impl<'a> Ctx<'a> {
             let s = self.eff(c);
             let first_round = (self.k.played() & self.gt.cards_of(s)).is_empty();
             let pct = self.cfg.defender_cash_pct.or(self.pct());
+            if self.gt == GameType::Grand {
+                return self.highest_holds(c);
+            }
             self.secure_at(c, s, pct)
                 || (self.cfg.defender_blind_cash
                     && self.k.is_top(c)

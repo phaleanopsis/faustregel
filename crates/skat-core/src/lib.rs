@@ -22,6 +22,7 @@
 //! ```
 
 pub mod agent;
+pub mod bidding;
 pub mod card;
 pub mod cards;
 pub mod deal;

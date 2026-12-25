@@ -22,7 +22,9 @@
 //! 2 of the declarer's 12 cards were in the original Skat is unknown, so the world is
 //! accepted with probability (pairs for which the heuristic picks this declarer) / 66.
 //!
-//! Hand games (Skat not picked up) are not supported.
+//! In Hand games nobody knows the Skat: it is drawn like a discard the player can't see (for the declarer
+//! together with the cards of the player before them). Only [`SetupPrior::Uniform`] works there, because
+//! the setup heuristic plays no Hand games.
 
 use crate::card::Card;
 use crate::cards::CardSet;
@@ -59,8 +61,8 @@ pub fn sample_worlds(
     max_tries: usize,
 ) -> Vec<World> {
     assert!(
-        !obs.contract.hand,
-        "Hand games are not supported by the sampler"
+        !obs.contract.hand || prior == SetupPrior::Uniform,
+        "the setup heuristic plays no Hand games"
     );
     let s = Setting::new(obs);
     let mut out = Vec::with_capacity(n);
@@ -83,7 +85,7 @@ struct Setting {
     my_hand: CardSet,
     known_skat: Option<CardSet>,
     /// The two hidden holders: (position, cards it can take, number of cards).
-    /// For a defender, holder 1 is the declarer together with the Skat.
+    /// Holder 1 has the Skat as well if I don't know it (as a defender it is the declarer).
     holders: [(Position, CardSet, u32); 2],
     /// Cards whose holder I can't see (includes a Skat I don't know).
     hidden: CardSet,
@@ -97,9 +99,13 @@ impl Setting {
         let hidden = CardSet::ALL - k.played() - obs.hand - obs.skat.unwrap_or_default();
         let holders = if me == decl {
             let [a, b] = k.others();
+            let (more, skat) = match obs.skat {
+                Some(_) => (CardSet::EMPTY, 0),
+                None => (k.possible_skat(), 2),
+            };
             [
                 (a, k.possible(a), k.cards_left(a)),
-                (b, k.possible(b), k.cards_left(b)),
+                (b, k.possible(b) | more, k.cards_left(b) + skat),
             ]
         } else {
             let partner = k.partner().unwrap();
@@ -147,14 +153,14 @@ impl Setting {
         let (set0, set1) = self.split(rng)?;
         let mut hands = [CardSet::EMPTY; 3];
         hands[self.me.index()] = self.my_hand;
-        let skat = if self.me == self.decl {
-            hands[self.holders[0].0.index()] = set0;
-            hands[self.holders[1].0.index()] = set1;
-            self.known_skat.unwrap()
+        hands[self.holders[0].0.index()] = set0;
+        let other = self.holders[1].0;
+        let skat = if let Some(skat) = self.known_skat {
+            hands[other.index()] = set1;
+            skat
         } else {
-            // set1 = declarer's current hand + Skat: find the discard.
-            hands[self.holders[0].0.index()] = set0;
-            let decl_can = self.k.possible(self.decl);
+            // set1 = the other's current hand + Skat (as a defender: the declarer's): find the Skat.
+            let can = self.k.possible(other);
             let discard = match prior {
                 SetupPrior::Heuristic => {
                     let twelve = set1 | self.k.played_by(self.decl);
@@ -165,10 +171,10 @@ impl Setting {
                     discard
                 }
                 SetupPrior::Uniform => {
-                    // Uniform among the pairs that leave the declarer a possible hand.
+                    // Uniform among the pairs that leave the other a possible hand.
                     let pairs: Vec<CardSet> = pairs(set1)
                         .filter(|&d| {
-                            (set1 - d).is_subset(decl_can) && d.is_subset(self.k.possible_skat())
+                            (set1 - d).is_subset(can) && d.is_subset(self.k.possible_skat())
                         })
                         .collect();
                     if pairs.is_empty() {
@@ -177,10 +183,10 @@ impl Setting {
                     pairs[rng.below(pairs.len() as u64) as usize]
                 }
             };
-            if !(set1 - discard).is_subset(decl_can) || !discard.is_subset(self.k.possible_skat()) {
+            if !(set1 - discard).is_subset(can) || !discard.is_subset(self.k.possible_skat()) {
                 return None;
             }
-            hands[self.decl.index()] = set1 - discard;
+            hands[other.index()] = set1 - discard;
             discard
         };
         let world = World { hands, skat };
